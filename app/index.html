@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Implied Volatility Surface</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<style>
+  :root { --ink:#1F2430; --muted:#5B6475; --grid:#E3E7EE; --teal:#00798C; --orange:#D9822B; --red:#B3412E; --bg:#F6F7F9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Calibri, "Segoe UI", Carlito, Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:14px 24px; background:#fff; border-bottom:1px solid var(--grid); } header h1 { font-size:20px; margin:0; } header .sub { color:var(--muted); font-size:13px; }
+  main { padding:18px 24px; max-width:1500px; margin:0 auto; }
+  .card { background:#fff; border:1px solid var(--grid); border-radius:10px; padding:16px 20px; margin-bottom:18px; }
+  h3 { font-size:15px; margin:0 0 10px; }
+  .grid2 { display:grid; grid-template-columns: minmax(0,1.35fr) minmax(0,1fr); gap:18px; }
+  #tabs button { font:inherit; font-size:14px; padding:6px 14px; margin-right:6px; border-radius:6px; border:1px solid var(--teal); background:#fff; color:var(--teal); cursor:pointer; }
+  #tabs button.on { background:var(--teal); color:#fff; }
+  .kpis { display:grid; grid-template-columns: repeat(5, 1fr); gap:10px; margin-top:12px; }
+  .kpi { border:1px solid var(--grid); border-radius:8px; padding:8px 12px; } .kpi .l { font-size:12px; color:var(--muted); } .kpi .v { font-size:20px; font-weight:700; }
+  .calc { display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; align-items:end; }
+  .calc label { font-size:12px; color:var(--muted); display:block; } .calc input, .calc select { font:inherit; width:100%; padding:5px 8px; border:1px solid var(--grid); border-radius:6px; }
+  .out { font-size:15px; margin-top:10px; line-height:1.6; } .out b { color:var(--teal); }
+  .note { color:var(--muted); font-size:12.5px; }
+  @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: 1fr 1fr; } .calc { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<header><h1>How does the options market price risk by strike and maturity?</h1><div class="sub" id="sub"></div></header>
+<main>
+  <div class="card"><div id="tabs"></div><div class="kpis" id="kpis"></div></div>
+  <div class="grid2">
+    <div class="card"><h3>Implied volatility surface (SVI per expiry, total variance interpolated across expiries)</h3><div id="surf" style="height:560px"></div></div>
+    <div>
+      <div class="card"><h3>Skew: implied vol by strike, three expiries (dots are market quotes)</h3><div id="skew" style="height:300px"></div></div>
+      <div class="card"><h3>Term structure: at-the-money vol by expiry</h3><div id="term" style="height:230px"></div></div>
+    </div>
+  </div>
+  <div class="card"><h3>Calculator: read the surface, price an option, or invert a price</h3>
+    <div class="calc">
+      <div><label>Strike</label><input id="cK" type="number" step="1"></div>
+      <div><label>Days to expiry</label><input id="cD" type="number" step="1" value="90"></div>
+      <div><label>Type</label><select id="cC"><option value="put">Put</option><option value="call">Call</option></select></div>
+      <div><label>Option price to invert (optional)</label><input id="cP" type="number" step="0.01"></div>
+    </div>
+    <div class="out" id="cOut"></div>
+    <div class="note">Forward and rate are interpolated from the fitted expiries. Implied vol from a price uses bisection on the Black-76 formula, the same code as the Python model.</div>
+  </div>
+  <div class="note" id="foot"></div>
+</main>
+<script>/*ENGINE_JS*/</script>
+<script>
+const PAYLOAD = /*DATA*/null;
+const D = PAYLOAD.data, M = PAYLOAD.metrics, V = window.Vol;
+const INK = "#1F2430", MUTED = "#5B6475", GRID = "#E3E7EE", TEAL = "#00798C", ORANGE = "#D9822B";
+const font = { family: "Calibri, Carlito, Arial", size: 13, color: INK };
+let cur = "SPY";
+const pct = (x, d = 1) => (x * 100).toFixed(d) + "%";
+const slicesOf = t => D[t].slices.map(s => [s.T, s.p]);
+function interp(t, T, key) {
+  const s = D[t].slices; if (T <= s[0].T) return s[0][key]; if (T >= s[s.length - 1].T) return s[s.length - 1][key];
+  for (let i = 0; i < s.length - 1; i++) if (s[i].T <= T && T <= s[i + 1].T) return s[i][key] + (s[i + 1][key] - s[i][key]) * (T - s[i].T) / (s[i + 1].T - s[i].T);
+}
+function tabs() {
+  document.getElementById("tabs").innerHTML = Object.keys(D).map(t => `<button data-t="${t}" class="${t === cur ? "on" : ""}">${t} · ${D[t].name}</button>`).join("");
+  document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { cur = b.dataset.t; render(); });
+}
+function kpis() {
+  const k = M.tickers[cur];
+  const items = [["Spot", "$" + k.spot.toFixed(2)], ["ATM vol, 30 days", pct(k.atm_30d)], ["ATM vol, 1 year", pct(k.atm_365d)],
+    ["90-day skew (90% put minus 110% call)", "+" + (k.skew_90d * 100).toFixed(1) + " pts"], ["Quotes / expiries fitted", k.quotes.toLocaleString() + " / " + k.expiries]];
+  document.getElementById("kpis").innerHTML = items.map(([l, v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+}
+function surface() {
+  const s = slicesOf(cur), m = [], days = [], z = [];
+  for (let i = 0; i <= 40; i++) m.push(0.8 + 0.35 * i / 40);
+  const d0 = Math.max(s[0][0] * 365, 20), d1 = Math.min(s[s.length - 1][0] * 365, 730);
+  for (let j = 0; j < 40; j++) days.push(d0 + (d1 - d0) * j / 39);
+  days.forEach(d => z.push(m.map(x => V.surfaceIv(s, Math.log(x), d / 365) * 100)));
+  const pts = D[cur].pts.filter(p => Math.exp(p[0]) >= 0.8 && Math.exp(p[0]) <= 1.15 && p[2] * 365 >= 20 && p[2] * 365 <= 730);
+  Plotly.react("surf", [
+    { type: "surface", x: m.map(x => x * 100), y: days, z, colorscale: [[0, "#E6F2F4"], [0.5, "#7FB8C2"], [1, TEAL]], opacity: 0.93, showscale: false,
+      hovertemplate: "strike %{x:.0f}% of forward<br>%{y:.0f} days<br>IV %{z:.1f}%<extra></extra>" },
+    { type: "scatter3d", mode: "markers", x: pts.map(p => Math.exp(p[0]) * 100), y: pts.map(p => p[2] * 365), z: pts.map(p => p[1] * 100),
+      marker: { size: 1.8, color: INK, opacity: 0.5 }, hoverinfo: "skip" }],
+    { margin: { l: 0, r: 0, t: 0, b: 0 }, font, showlegend: false, scene: { xaxis: { title: { text: "Strike / forward (%)" } }, yaxis: { title: { text: "Days to expiry" } }, zaxis: { title: { text: "IV (%)" } },
+      camera: { eye: { x: 1.7, y: -1.4, z: 0.7 } }, aspectmode: "manual", aspectratio: { x: 1.2, y: 1.2, z: 0.7 } } }, { displayModeBar: false, responsive: true });
+}
+function skew() {
+  const sl = D[cur].slices, pick = [sl[Math.min(2, sl.length - 1)], sl[Math.floor(sl.length / 2)], sl[sl.length - 1]], cols = [TEAL, ORANGE, INK], tr = [];
+  pick.forEach((s, i) => {
+    const pts = D[cur].pts.filter(p => Math.abs(p[2] - s.T) < 1e-4 && Math.exp(p[0]) >= 0.7 && Math.exp(p[0]) <= 1.3);
+    tr.push({ x: pts.map(p => Math.exp(p[0]) * 100), y: pts.map(p => p[1] * 100), mode: "markers", marker: { size: 6, color: cols[i], opacity: 0.45 }, showlegend: false, hoverinfo: "skip" });
+    const lo = Math.max(s.kr[0], Math.log(0.7)), hi = Math.min(s.kr[1], Math.log(1.3)), ks = []; for (let j = 0; j <= 80; j++) ks.push(lo + (hi - lo) * j / 80);
+    tr.push({ x: ks.map(k => Math.exp(k) * 100), y: ks.map(k => Math.sqrt(V.sviW(s.p, k) / s.T) * 100), mode: "lines", line: { color: cols[i], width: 2.4 }, name: s.expiry,
+      hovertemplate: s.expiry + "<br>%{x:.0f}% of forward: %{y:.1f}%<extra></extra>" });
+  });
+  Plotly.react("skew", tr, { margin: { l: 50, r: 10, t: 10, b: 40 }, font, xaxis: { title: { text: "Strike / forward (%)" }, gridcolor: GRID, range: [70, 130] }, yaxis: { title: { text: "IV (%)" }, gridcolor: GRID },
+    legend: { orientation: "h", y: 1.12 } }, { displayModeBar: false, responsive: true });
+}
+function term() {
+  const s = D[cur].slices;
+  Plotly.react("term", [{ x: s.map(x => x.T * 365), y: s.map(x => Math.sqrt(Math.max(V.sviW(x.p, 0), 1e-12) / x.T) * 100), mode: "lines+markers",
+    line: { color: TEAL, width: 2 }, marker: { size: 7 }, hovertemplate: "%{x:.0f} days: %{y:.1f}%<extra></extra>" }],
+    { margin: { l: 50, r: 10, t: 10, b: 40 }, font, xaxis: { title: { text: "Days to expiry" }, type: "log", gridcolor: GRID, tickvals: [7, 14, 30, 60, 90, 180, 365, 730] }, yaxis: { title: { text: "ATM IV (%)" }, gridcolor: GRID } },
+    { displayModeBar: false, responsive: true });
+}
+function calc() {
+  const K = +document.getElementById("cK").value, days = +document.getElementById("cD").value, call = document.getElementById("cC").value === "call";
+  const P = document.getElementById("cP").value, out = document.getElementById("cOut");
+  if (!(K > 0 && days > 0)) { out.innerHTML = ""; return; }
+  const T = days / 365, F = interp(cur, T, "F"), r = interp(cur, T, "r"), df = Math.exp(-r * T), k = Math.log(K / F);
+  const iv = V.surfaceIv(slicesOf(cur), k, T), price = V.black(F, K, T, iv, df, call);
+  let html = `Forward <b>${F.toFixed(2)}</b> · strike ${(K / F * 100).toFixed(1)}% of forward · surface implied vol <b id="calcIv">${pct(iv, 2)}</b> · model ${call ? "call" : "put"} price <b id="calcPx">$${price.toFixed(2)}</b>`;
+  if (P !== "") {
+    const inv = V.impliedVol(+P, F, K, T, df, call);
+    html += `<br>Price $${(+P).toFixed(2)} implies <b id="calcInv">${inv === null ? "no valid vol (outside arbitrage bounds)" : pct(inv, 2)}</b>` +
+      (inv === null ? "" : ` · ${inv > iv ? "richer" : "cheaper"} than the surface by ${(Math.abs(inv - iv) * 100).toFixed(2)} vol pts`);
+  }
+  out.innerHTML = html;
+}
+function render() {
+  tabs(); kpis(); surface(); skew(); term();
+  document.getElementById("cK").value = Math.round(D[cur].spot * 0.95); calc();
+}
+document.getElementById("sub").textContent = `Seven option chains from Yahoo Finance, ${M.valuation_time}. ${M.totals.quotes.toLocaleString()} out-of-the-money quotes, ${M.totals.expiries} expiries, raw SVI per expiry.`;
+document.getElementById("foot").textContent = `Butterfly check passes on all ${M.totals.butterfly_ok} fitted expiries; calendar check fails on ${M.totals.calendar_violations_quoted} of ${M.totals.calendar_pairs} consecutive pairs within quoted strikes. Not investment advice.`;
+["cK", "cD", "cC", "cP"].forEach(id => document.getElementById(id).addEventListener("input", calc));
+render();
+</script>
+</body>
+</html>
